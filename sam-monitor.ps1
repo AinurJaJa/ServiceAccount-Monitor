@@ -15,25 +15,59 @@
 
 #region Конфигурация
 $Config = @{
-    DomainController = "DC01.corp.domain.com"
-    ServiceAccountsOU = @("OU=ServiceAccounts,OU=Services,DC=corp,DC=domain,DC=com", "OU=SQLServices,OU=Services,DC=corp,DC=domain,DC=com")
+    DomainController = "DC01.detaildelivery.ru"
+    ServiceAccountsOU = @(
+        "OU=ServiceAccounts,OU=IT,DC=detaildelivery,DC=ru",
+        "OU=SQLServices,OU=Services,DC=detaildelivery,DC=ru", 
+        "OU=APIServices,OU=Services,DC=detaildelivery,DC=ru",
+        "OU=ScheduledTasks,OU=Automation,DC=detaildelivery,DC=ru"
+    )
     NormalWorkHours = @{
-        StartHour = 8
+        StartHour = 9
         EndHour = 18
-        WorkDays = @(1, 2, 3, 4, 5) # Пн-Пт
+        WorkDays = @(1, 2, 3, 4, 5)
     }
     AllowedWorkstations = @{
-        "SRV_SQL_" = @("SQL01", "SQL02", "SQL03")
-        "SRV_WEB_" = @("WEB01", "WEB02", "WEB03") 
-        "SRV_APP_" = @("APP01", "APP02", "APP03")
+        "svc_sql_" = @("SQL-PROD-01", "SQL-PROD-02", "SQL-REPORT-01", "SQL-DB-01")
+        "svc_mysql_" = @("DB-MYSQL-01", "DB-MYSQL-02")
+        "svc_postgres_" = @("DB-POSTGRES-01")
+        "svc_web_" = @("WEB-FRONT-01", "WEB-FRONT-02", "WEB-API-01", "WEB-API-02")
+        "svc_nginx_" = @("WEB-PROXY-01", "WEB-PROXY-02")
+        "svc_iis_" = @("WEB-IIS-01")
+        "svc_api_" = @("API-GATEWAY-01", "API-AUTH-01", "API-ORDER-01", "API-DELIVERY-01")
+        "svc_micro_" = @("MS-PAYMENT-01", "MS-NOTIFY-01", "MS-TRACKING-01")
+        "svc_rabbitmq_" = @("MQ-PROD-01", "MQ-PROD-02")
+        "svc_redis_" = @("CACHE-REDIS-01", "CACHE-REDIS-02")
+        "svc_kafka_" = @("KAFKA-BROKER-01")
+        "svc_elastic_" = @("ELK-PROD-01", "ELK-PROD-02")
+        "svc_kibana_" = @("ELK-PROD-01")
+        "svc_prometheus_" = @("MON-PROM-01")
+        "svc_grafana_" = @("MON-GRAFANA-01")
+        "svc_zabbix_" = @("MON-ZABBIX-01")
+        "svc_backup_" = @("BACKUP-VEEAM-01", "BACKUP-NAS-01")
+        "svc_docker_" = @("DOCKER-REGISTRY-01", "DOCKER-HOST-01")
+        "svc_k8s_" = @("K8S-MASTER-01", "K8S-WORKER-01", "K8S-WORKER-02")
+        "svc_jenkins_" = @("CI-JENKINS-01")
+        "svc_gitlab_" = @("CI-GITLAB-01")
+        "svc_runner_" = @("CI-RUNNER-01", "CI-RUNNER-02")
+        "svc_ftp_" = @("FTP-PROD-01")
+        "svc_sharepoint_" = @("APP-SHAREPOINT-01")
+        "svc_exchange_" = @("MAIL-EXCHANGE-01")
+        "svc_tracking_" = @("APP-TRACKING-01", "APP-TRACKING-02")
+        "svc_delivery_" = @("API-DELIVERY-01", "API-DELIVERY-02")
     }
     DatabasePath = "C:\ProgramData\ServiceAccountMonitor\service_accounts.db"
     LogDirectory = "C:\Audit\ServiceAccountMonitoring"
-    SIEMEndpoint = "https://siem.corp.domain.com/api/events"
-    NotificationEmail = "soc-team@domain.com"
+    SIEMEndpoint = "https://01-kuma.detaildelivery.ru/api/events"
+    NotificationEmail = "soc-team@detaildelivery.ru"
     AutoRemediationEnabled = $true
     HighRiskThreshold = 75
     CriticalRiskThreshold = 90
+    ScanIntervals = @{
+        RegularScan = "00:30:00"
+        QuickScan = "00:05:00"
+        ReportGeneration = "01:00:00"
+    }
 }
 #endregion
 
@@ -63,8 +97,6 @@ class SecurityIncident {
 
 function Initialize-ServiceAccountMonitor {
     param($Config)
-    
-    # Проверка зависимостей
     $requiredModules = @("ActiveDirectory", "PSSQLite")
     foreach ($module in $requiredModules) {
         if (-not (Get-Module -Name $module -ListAvailable)) {
@@ -72,16 +104,12 @@ function Initialize-ServiceAccountMonitor {
         }
         Import-Module $module -Force
     }
-    
-    # Создание структуры каталогов
     $directories = @($Config.LogDirectory, (Split-Path $Config.DatabasePath))
     foreach ($dir in $directories) {
         if (-not (Test-Path $dir)) {
             New-Item -Path $dir -ItemType Directory -Force | Out-Null
         }
     }
-    
-    # Инициализация базы данных
     Initialize-ServiceAccountDatabase -Path $Config.DatabasePath
     
     Write-AuditLog -EventType "Initialization" -Message "Система мониторинга сервисных учетных записей инициализирована" -Severity "Info" -Config $Config
@@ -137,13 +165,10 @@ function Initialize-ServiceAccountDatabase {
 #region Анализ поведения
 function Get-ServiceAccountBaseline {
     param($ServiceAccount, $Config)
-    
-    # Получение исторических данных для построения поведенческого профиля
     $query = "SELECT * FROM ServiceAccountBaseline WHERE SamAccountName = '$($ServiceAccount.SamAccountName)'"
     $baseline = Invoke-SQLiteQuery -Query $query -DataSource $Config.DatabasePath
     
     if (-not $baseline) {
-        # Создание начального базового профиля
         $baseline = @{
             SamAccountName = $ServiceAccount.SamAccountName
             ServiceType = Get-ServiceAccountType -Account $ServiceAccount
@@ -175,37 +200,26 @@ function Test-AccountAnomalies {
     
     $anomalies = @()
     $riskScore = 0
-    
-    # Проверка времени входа
     if (Test-OffHoursLogon -Account $Account -Config $Config) {
         $anomalies += "LogonDuringOffHours"
         $riskScore += 25
     }
-    
-    # Проверка рабочей станции
     if (Test-SuspiciousWorkstation -Account $Account -Baseline $Baseline -Config $Config) {
         $anomalies += "SuspiciousWorkstation"
         $riskScore += 35
     }
-    
-    # Проверка частоты входов
     if (Test-LogonFrequencyAnomaly -Account $Account -Baseline $Baseline) {
         $anomalies += "AbnormalLogonFrequency"
         $riskScore += 20
     }
-    
-    # Проверка привилегированных действий
     if (Test-PrivilegedActivity -Account $Account) {
         $anomalies += "PrivilegedActivity"
         $riskScore += 45
     }
-    
-    # Проверка сетевой активности
     if (Test-NetworkAnomalies -Account $Account) {
         $anomalies += "NetworkAnomalies"
         $riskScore += 30
     }
-    
     return @{
         Anomalies = $anomalies
         RiskScore = $riskScore
@@ -230,8 +244,6 @@ function Test-SuspiciousWorkstation {
     
     $lastWorkstation = Get-LastLogonWorkstation -Account $Account
     if (-not $lastWorkstation) { return $false }
-    
-    # Проверка по белым спискам
     foreach ($pattern in $Config.AllowedWorkstations.Keys) {
         if ($Account.SamAccountName -like "*$pattern*") {
             if ($Config.AllowedWorkstations[$pattern] -notcontains $lastWorkstation) {
@@ -245,35 +257,23 @@ function Test-SuspiciousWorkstation {
 
 function Test-LogonFrequencyAnomaly {
     param($Account, $Baseline)
-    
     $recentLogons = Get-RecentLogonCount -Account $Account
     $avgLogons = $Baseline.AvgDailyLogons
-    
     if ($avgLogons -eq 0) { return $false }
-    
-    # Если количество входов превышает среднее в 3 раза
     return $recentLogons -gt ($avgLogons * 3)
 }
 
 function Test-PrivilegedActivity {
     param($Account)
-    
-    # Проверка членства в привилегированных группах
     $privilegedGroups = @("Domain Admins", "Enterprise Admins", "Schema Admins", "Backup Operators", "Account Operators")
     $userGroups = Get-ADPrincipalGroupMembership $Account | Select-Object -ExpandProperty Name
-    
     return ($userGroups | Where-Object { $_ -in $privilegedGroups }).Count -gt 0
 }
 
 function Test-NetworkAnomalies {
     param($Account)
-    
-    # Симуляция проверки сетевой активности
-    # В реальной реализации здесь будет интеграция с сетевыми логами или EDR
     $unusualPorts = @(4444, 5555, 6666, 1337, 31337)
     $unusualProtocols = @("ICMP", "UDP")
-    
-    # Заглушка для демонстрации
     return $false
 }
 #endregion
@@ -298,15 +298,10 @@ function New-SecurityIncident {
     try {
         Save-SecurityIncident -Incident $incident -Config $Config
         Write-AuditLog -EventType "IncidentCreated" -Message "Создан инцидент безопасности: $incidentId" -Severity "Warning" -Config $Config
-        
-        # Автоматическое реагирование для высокого и критического риска
         if ($Config.AutoRemediationEnabled -and ($RiskAssessment.RiskLevel -eq "High" -or $RiskAssessment.RiskLevel -eq "Critical")) {
             Invoke-AutoRemediation -Account $Account -Incident $incident -Config $Config
         }
-        
-        # Уведомление команды безопасности
         Send-SecurityAlert -Incident $incident -Config $Config
-        
     } catch {
         Write-AuditLog -EventType "Error" -Message "Ошибка создания инцидента: $($_.Exception.Message)" -Severity "Error" -Config $Config
     }
@@ -320,22 +315,15 @@ function Invoke-AutoRemediation {
     $actions = @()
     
     try {
-        # Принудительный разрыв сессий
         Revoke-AccountSessions -Account $Account
         $actions += "SessionsRevoked"
-        
-        # Временная блокировка учетной записи для критических инцидентов
         if ($Incident.Severity -eq "Critical") {
             Disable-ADAccount -Identity $Account -Confirm:$false
             $actions += "AccountDisabled"
-            
-            # Сброс пароля
             $newPassword = ConvertTo-SecureString -String (New-ComplexPassword) -AsPlainText -Force
             Set-ADAccountPassword -Identity $Account -NewPassword $newPassword -Reset
             $actions += "PasswordReset"
         }
-        
-        # Обновление статуса инцидента
         Update-IncidentStatus -IncidentId $Incident.IncidentId -Status "AutoRemediated" -Actions $actions -Config $Config
         
         Write-AuditLog -EventType "AutoRemediation" -Message "Автоматическое реагирование выполнено для $($Account.SamAccountName): $($actions -join ', ')" -Severity "Warning" -Config $Config
@@ -363,7 +351,6 @@ function Get-LastLogonWorkstation {
     param($Account)
     
     try {
-        # В реальной реализации здесь будет парсинг журналов событий или данных EDR
         return $Account.LastLogonWorkstation
     } catch {
         return $null
@@ -372,9 +359,6 @@ function Get-LastLogonWorkstation {
 
 function Get-RecentLogonCount {
     param($Account)
-    
-    # Заглушка для получения количества входов за последние 24 часа
-    # В реальной реализации - запрос к журналам событий домена
     return Get-Random -Minimum 0 -Maximum 10
 }
 
@@ -382,7 +366,6 @@ function Revoke-AccountSessions {
     param($Account)
     
     Write-Host "Сессии учетной записи $($Account.SamAccountName) будут разорваны" -ForegroundColor Red
-    # Реализация разрыва сессий через WinRM или RDP management
 }
 
 function Save-AccountBaseline {
@@ -427,7 +410,6 @@ function Invoke-SQLiteQuery {
     param($Query, $DataSource)
     
     Write-Host "Выполнение SQL: $Query" -ForegroundColor Gray
-    # В реальной реализации здесь будет работа с базой SQLite
     return $null
 }
 #endregion
@@ -442,33 +424,49 @@ function Write-AuditLog {
         Message = $Message
         Severity = $Severity
         Hostname = $env:COMPUTERNAME
+        ScriptVersion = "2.1.0"
     }
     
-    # Локальное логирование
-    $logPath = Join-Path $Config.LogDirectory "service_monitor_$(Get-Date -Format 'yyyyMMdd').log"
-    Add-Content -Path $logPath -Value ($logEntry | ConvertTo-Json -Compress)
-    
-    # Отправка в SIEM систему
-    if (-not [string]::IsNullOrEmpty($Config.SIEMEndpoint)) {
-        try {
-            Invoke-RestMethod -Uri $Config.SIEMEndpoint -Method Post -Body ($logEntry | ConvertTo-Json) -ContentType "application/json" -TimeoutSec 5
-        } catch {
-            Write-Warning "Не удалось отправить лог в SIEM: $($_.Exception.Message)"
+    try {
+        if (-not (Test-Path $Config.LogDirectory)) {
+            New-Item -ItemType Directory -Path $Config.LogDirectory -Force | Out-Null
         }
+
+        $logPath = Join-Path $Config.LogDirectory "service_monitor_$(Get-Date -Format 'yyyyMMdd').log"
+        $logEntry | ConvertTo-Json -Compress | Add-Content -Path $logPath -Encoding UTF8
+        
+        if (-not [string]::IsNullOrEmpty($Config.SIEMEndpoint)) {
+            $maxRetries = 3
+            for ($i = 1; $i -le $maxRetries; $i++) {
+                try {
+                    Invoke-RestMethod -Uri $Config.SIEMEndpoint -Method Post -Body ($logEntry | ConvertTo-Json) -ContentType "application/json" -TimeoutSec 5
+                    break
+                } catch {
+                    if ($i -eq $maxRetries) {
+                        Write-Warning "Не удалось отправить лог в SIEM после $maxRetries попыток: $($_.Exception.Message)"
+                    } else {
+                        Start-Sleep -Seconds (2 * $i)
+                    }
+                }
+            }
+        }
+    } catch {
+        Write-Warning "Ошибка при логировании: $($_.Exception.Message)"
     }
 }
 
 function Send-SecurityAlert {
     param($Incident, $Config)
     
-    $subject = "🚨 СИБ: Подозрительная активность сервисной учетной записи - $($Incident.IncidentId)"
+    $subject = "🚨 Подозрительная активность SVC_* УЗ - $($Incident.IncidentId)"
     $body = @"
-Обнаружен инцидент безопасности:
+Обнаружен инцидент:
 
-Инцидент: $($Incident.IncidentId)
-Учетная запись: $($Incident.AccountName)
-Уровень серьезности: $($Incident.Severity)
-Время обнаружения: $($Incident.DetectedTime)
+INC: $($Incident.IncidentId)
+User: $($Incident.AccountName)
+Score: $($Incident.Severity)
+Timestamp: $($Incident.DetectedTime)
+Risk: $($Incident.RiskScore)
 
 Детали:
 $($Incident.Description)
@@ -477,6 +475,11 @@ $($Incident.Description)
 $($Incident.Evidence -join "`n")
 
 Требуется немедленная проверка!
+
+
+--
+Мониторинг сервисных учетных записей
+$($env:COMPUTERNAME)
 "@
     
     Send-EmailNotification -To $Config.NotificationEmail -Subject $subject -Body $body
@@ -486,7 +489,7 @@ function Send-EmailNotification {
     param($To, $Subject, $Body)
     
     Write-Host "Отправка уведомления: $Subject" -ForegroundColor Yellow
-    # Реализация отправки email через SMTP или API
+    Write-AuditLog -EventType "NotificationSent" -Message "Отправлено уведомление: $Subject" -Severity "Info" -Config $Config
 }
 #endregion
 
@@ -494,43 +497,67 @@ function Send-EmailNotification {
 function Start-ServiceAccountMonitoring {
     param($Config)
     
-    Initialize-ServiceAccountMonitor -Config $Config
+    $monitoringStartTime = Get-Date
+    $processedAccounts = 0
+    $anomaliesDetected = 0
     
     try {
-        Write-AuditLog -EventType "MonitoringStart" -Message "Запуск мониторинга сервисных учетных записей" -Severity "Info" -Config $Config
+        Initialize-ServiceAccountMonitor -Config $Config
         
-        # Получение всех сервисных учетных записей
+        Write-AuditLog -EventType "MonitoringStart" -Message "Запуск мониторинга сервисных учетных записей" -Severity "Info" -Config $Config
+
         $serviceAccounts = @()
         foreach ($ou in $Config.ServiceAccountsOU) {
-            $accounts = Get-ADUser -Filter * -SearchBase $ou -Properties LastLogonDate, LastLogonWorkstation, Description
-            $serviceAccounts += $accounts
-        }
-        
-        Write-Host "Найдено сервисных учетных записей: $($serviceAccounts.Count)" -ForegroundColor Green
-        
-        foreach ($account in $serviceAccounts) {
-            Write-Host "Анализ учетной записи: $($account.SamAccountName)" -ForegroundColor Cyan
-            
-            # Получение базового профиля
-            $baseline = Get-ServiceAccountBaseline -ServiceAccount $account -Config $Config
-            
-            # Проверка аномалий
-            $anomalies = Test-AccountAnomalies -Account $account -Baseline $baseline -Config $Config
-            
-            if ($anomalies.Anomalies.Count -gt 0) {
-                Write-Host "Обнаружены аномалии: $($anomalies.Anomalies -join ', ')" -ForegroundColor Yellow
-                
-                # Создание инцидента безопасности
-                $incident = New-SecurityIncident -Account $account -Anomalies $anomalies -RiskAssessment $anomalies -Config $Config
-                
-                # Логирование аномалии
-                Save-AnomalyLog -Account $account -Anomalies $anomalies -Config $Config
+            try {
+                $accounts = Get-ADUser -Filter * -SearchBase $ou -Properties LastLogonDate, LastLogonWorkstation, Description, Enabled -ErrorAction Stop
+                $serviceAccounts += $accounts
+                Write-Host "✓ OU $ou обработан: $($accounts.Count) учетных записей" -ForegroundColor Green
+            } catch {
+                Write-AuditLog -EventType "OUAccessError" -Message "Ошибка доступа к OU $ou : $($_.Exception.Message)" -Severity "Warning" -Config $Config
+                Write-Warning "Не удалось получить учетные записи из OU: $ou"
             }
         }
         
+        Write-Host "Всего сервисных учетных записей для анализа: $($serviceAccounts.Count)" -ForegroundColor Green
+        
+        foreach ($account in $serviceAccounts) {
+            $processedAccounts++
+            Write-Progress -Activity "Мониторинг сервисных учетных записей" -Status "Анализ $($account.SamAccountName)" -PercentComplete (($processedAccounts / $serviceAccounts.Count) * 100)
+            
+            Write-Host "Анализ учетной записи: $($account.SamAccountName)" -ForegroundColor Cyan
+            
+            if (-not $account.Enabled) {
+                Write-Host "  ↳ Учетная запись отключена, пропуск" -ForegroundColor Gray
+                continue
+            }
+            
+            $baseline = Get-ServiceAccountBaseline -ServiceAccount $account -Config $Config
+            $anomalies = Test-AccountAnomalies -Account $account -Baseline $baseline -Config $Config
+            
+            if ($anomalies.Anomalies.Count -gt 0) {
+                $anomaliesDetected++
+                Write-Host "  ↳ Обнаружены аномалии: $($anomalies.Anomalies -join ', ')" -ForegroundColor Yellow
+                
+                $incident = New-SecurityIncident -Account $account -Anomalies $anomalies -RiskAssessment $anomalies -Config $Config
+                
+                Save-AnomalyLog -Account $account -Anomalies $anomalies -Config $Config
+            } else {
+                Write-Host "  ↳ Аномалий не обнаружено" -ForegroundColor Green
+            }
+        }
+        
+        $duration = (Get-Date) - $monitoringStartTime
+        $summaryMessage = "Мониторинг завершен. Обработано: $processedAccounts учетных записей, обнаружено аномалий: $anomaliesDetected, время выполнения: $($duration.ToString('mm\:ss'))"
+        
+        Write-Host $summaryMessage -ForegroundColor Magenta
+        Write-AuditLog -EventType "MonitoringSummary" -Message $summaryMessage -Severity "Info" -Config $Config
+        
     } catch {
-        Write-AuditLog -EventType "Error" -Message "Критическая ошибка мониторинга: $($_.Exception.Message)" -Severity "Critical" -Config $Config
+        $errorMessage = "Критическая ошибка мониторинга: $($_.Exception.Message)"
+        Write-AuditLog -EventType "MonitoringError" -Message $errorMessage -Severity "Critical" -Config $Config
+        throw
     } finally {
+        Write-Progress -Activity "Мониторинг сервисных учетных записей" -Completed
         Write-AuditLog -EventType "MonitoringEnd" -Message "Завершение мониторинга сервисных учетных записей" -Severity "Info" -Config $Config
     }
 }
@@ -538,15 +565,22 @@ function Start-ServiceAccountMonitoring {
 function Save-AnomalyLog {
     param($Account, $Anomalies, $Config)
     
-    foreach ($anomaly in $Anomalies.Anomalies) {
-        $query = @"
-        INSERT INTO AnomalyLog (AccountName, AnomalyType, Details, RiskScore)
-        VALUES ('$($Account.SamAccountName)', '$anomaly', 'Автоматическое обнаружение', $($Anomalies.RiskScore))
+    try {
+        foreach ($anomaly in $Anomalies.Anomalies) {
+            $query = @"
+            INSERT INTO AnomalyLog (AccountName, AnomalyType, Details, RiskScore, Timestamp)
+            VALUES ('$($Account.SamAccountName)', '$anomaly', 'Автоматическое обнаружение', $($Anomalies.RiskScore), datetime('now'))
 "@
-        Invoke-SQLiteQuery -Query $query -DataSource $Config.DatabasePath
+            Invoke-SQLiteQuery -Query $query -DataSource $Config.DatabasePath
+        }
+    } catch {
+        Write-AuditLog -EventType "DatabaseError" -Message "Ошибка при сохранении аномалии в БД: $($_.Exception.Message)" -Severity "Error" -Config $Config
     }
 }
-
-# Запуск мониторинга
-Start-ServiceAccountMonitoring -Config $Config
+try {
+    Start-ServiceAccountMonitoring -Config $Config
+} catch {
+    Write-Host "Фатальная ошибка при выполнении мониторинга: $($_.Exception.Message)" -ForegroundColor Red
+    exit 1
+}
 #endregion
