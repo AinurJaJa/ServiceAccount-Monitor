@@ -233,6 +233,21 @@ function Test-OffHoursLogon {
     if (-not $Account.LastLogonDate) { return $false }
     
     $logonTime = $Account.LastLogonDate
+
+    $holidays = @(
+        "2026-01-01", "2026-01-02", "2026-01-03", "2026-01-04", "2026-01-05",
+        "2026-01-07", "2026-02-23", "2026-03-08", "2026-05-01", "2026-05-09",
+        "2026-06-12", "2026-11-04"
+    )
+    
+    $currentDate = $logonTime.ToString("yyyy-MM-dd")
+    if ($holidays -contains $currentDate) {
+        Write-AuditLog -EventType "HolidayDetection" `
+                      -Message "Вход в праздничный день: $currentDate для $($Account.SamAccountName)" `
+                      -Severity "Info" -Config $Config
+        return $true
+    }
+    
     $isWorkDay = $Config.NormalWorkHours.WorkDays -contains $logonTime.DayOfWeek.value__
     $isWorkHour = $logonTime.Hour -ge $Config.NormalWorkHours.StartHour -and $logonTime.Hour -le $Config.NormalWorkHours.EndHour
     
