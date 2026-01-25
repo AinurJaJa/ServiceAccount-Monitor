@@ -231,28 +231,39 @@ function Test-OffHoursLogon {
     param($Account, $Config)
     
     if (-not $Account.LastLogonDate) { return $false }
-    
-    $logonTime = $Account.LastLogonDate
+    $logonTime = [System.TimeZoneInfo]::ConvertTimeBySystemTimeZoneId(
+        $Account.LastLogonDate, 
+        [System.TimeZoneInfo]::Local.Id
+    )
 
+    $currentDate = $logonTime.ToString("yyyy-MM-dd")
+    $currentDayOfWeek = $logonTime.DayOfWeek.value__
     $holidays = @(
         "2026-01-01", "2026-01-02", "2026-01-03", "2026-01-04", "2026-01-05",
         "2026-01-07", "2026-02-23", "2026-03-08", "2026-05-01", "2026-05-09",
         "2026-06-12", "2026-11-04"
     )
-    
-    $currentDate = $logonTime.ToString("yyyy-MM-dd")
+    $preHolidays = @(
+        "2026-12-31"
+    )
     if ($holidays -contains $currentDate) {
         Write-AuditLog -EventType "HolidayDetection" `
                       -Message "Вход в праздничный день: $currentDate для $($Account.SamAccountName)" `
                       -Severity "Info" -Config $Config
         return $true
     }
-    
-    $isWorkDay = $Config.NormalWorkHours.WorkDays -contains $logonTime.DayOfWeek.value__
-    $isWorkHour = $logonTime.Hour -ge $Config.NormalWorkHours.StartHour -and $logonTime.Hour -le $Config.NormalWorkHours.EndHour
-    
+    if ($preHolidays -contains $currentDate) {
+        Write-AuditLog -EventType "PreHolidayDetection" `
+                      -Message "Вход в предпраздничный день (сокращённый график): $currentDate для $($Account.SamAccountName)" `
+                      -Severity "Info" -Config $Config
+        return $logonTime.Hour -ge 14
+    }
+    $isWorkDay = $Config.NormalWorkHours.WorkDays -contains $currentDayOfWeek
+    $isWorkHour = $logonTime.Hour -ge $Config.NormalWorkHours.StartHour -and `
+                  $logonTime.Hour -le $Config.NormalWorkHours.EndHour
     return (-not $isWorkDay) -or (-not $isWorkHour)
 }
+
 
 function Test-SuspiciousWorkstation {
     param($Account, $Baseline, $Config)
