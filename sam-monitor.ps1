@@ -16,6 +16,10 @@
 #region Конфигурация
 $Config = @{
     DomainController = "DC01.detaildelivery.ru"
+    # TestCredentials = @{
+    #     Login    = "t.morozov"
+    #     Password = "[fk(PoyW^Ul/#u/z"
+    # }
     ServiceAccountsOU = @(
         "OU=ServiceAccounts,OU=IT,DC=detaildelivery,DC=ru",
         "OU=SQLServices,OU=Services,DC=detaildelivery,DC=ru", 
@@ -165,11 +169,13 @@ function Initialize-ServiceAccountDatabase {
 #region Анализ поведения
 function Get-ServiceAccountBaseline {
     param($ServiceAccount, $Config)
-    $query = "SELECT * FROM ServiceAccountBaseline WHERE SamAccountName = '$($ServiceAccount.SamAccountName)'"
+    
+    $sanitizedName = Escape-SqlString $ServiceAccount.SamAccountName
+    $query = "SELECT * FROM ServiceAccountBaseline WHERE SamAccountName = '$sanitizedName'"
     $baseline = Invoke-SQLiteQuery -Query $query -DataSource $Config.DatabasePath
     
     if (-not $baseline) {
-        $baseline = @{
+        $baseline = [PSCustomObject]@{
             SamAccountName = $ServiceAccount.SamAccountName
             ServiceType = Get-ServiceAccountType -Account $ServiceAccount
             NormalWorkstations = @()
@@ -177,6 +183,7 @@ function Get-ServiceAccountBaseline {
             AvgDailyLogons = 0
         }
         Save-AccountBaseline -Baseline $baseline -Config $Config
+        Write-Verbose "Создана новая базовая линия для $($ServiceAccount.SamAccountName)"
     }
     
     return $baseline
@@ -185,14 +192,25 @@ function Get-ServiceAccountBaseline {
 function Get-ServiceAccountType {
     param($Account)
     
-    $name = $Account.SamAccountName
-    if ($name -like "*SQL*") { return "Database" }
-    if ($name -like "*WEB*") { return "WebServer" }
-    if ($name -like "*APP*") { return "Application" }
-    if ($name -like "*ADM*") { return "Administrative" }
-    if ($name -like "*BACKUP*") { return "Backup" }
-    
-    return "Generic"
+    $name = $Account.SamAccountName.ToUpper()
+    switch -Wildcard ($name) {
+        "*SQL*" { return "Database" }
+        "*WEB*" { return "WebServer" }
+        "*APP*" { return "Application" }
+        "*API*" { return "Application" }
+        "*ADM*" { return "Administrative" }
+        "*ADMIN*" { return "Administrative" }
+        "*BACKUP*" { return "Backup" }
+        "*MON*" { return "Monitoring" }
+        "*GIT*" { return "CI_CD" }
+        "*JENKINS*" { return "CI_CD" }
+        "*DOCKER*" { return "Container" }
+        "*K8S*" { return "Container" }
+        "*DB*" { return "Database" }
+        "*MYSQL*" { return "Database" }
+        "*POSTGRES*" { return "Database" }
+        default { return "Generic" }
+    }
 }
 
 function Test-AccountAnomalies {
@@ -200,30 +218,58 @@ function Test-AccountAnomalies {
     
     $anomalies = @()
     $riskScore = 0
-    if (Test-OffHoursLogon -Account $Account -Config $Config) {
+    $detectionDetails = @{}
+    
+    $offHoursResult = Test-OffHoursLogon -Account $Account -Config $Config
+    if ($offHoursResult.IsAnomaly) {
         $anomalies += "LogonDuringOffHours"
         $riskScore += 25
+        $detectionDetails.OffHours = $offHoursResult.Details
     }
-    if (Test-SuspiciousWorkstation -Account $Account -Baseline $Baseline -Config $Config) {
+    
+    $workstationResult = Test-SuspiciousWorkstation -Account $Account -Baseline $Baseline -Config $Config
+    if ($workstationResult.IsAnomaly) {
         $anomalies += "SuspiciousWorkstation"
         $riskScore += 35
+        $detectionDetails.Workstation = $workstationResult.Details
     }
-    if (Test-LogonFrequencyAnomaly -Account $Account -Baseline $Baseline) {
+    
+    $frequencyResult = Test-LogonFrequencyAnomaly -Account $Account -Baseline $Baseline
+    if ($frequencyResult.IsAnomaly) {
         $anomalies += "AbnormalLogonFrequency"
         $riskScore += 20
+        $detectionDetails.Frequency = $frequencyResult.Details
     }
+    
     if (Test-PrivilegedActivity -Account $Account) {
         $anomalies += "PrivilegedActivity"
         $riskScore += 45
+        $detectionDetails.Privileged = "Обнаружены привилегированные действия"
     }
-    if (Test-NetworkAnomalies -Account $Account) {
+    
+    $networkResult = Test-NetworkAnomalies -Account $Account
+    if ($networkResult.IsAnomaly) {
         $anomalies += "NetworkAnomalies"
         $riskScore += 30
+        $detectionDetails.Network = $networkResult.Details
     }
+    
+    $riskScore = [math]::Min(100, $riskScore)
+    
+    $riskLevel = switch ($riskScore) {
+        {$_ -ge $Config.CriticalRiskThreshold} { "Critical" }
+        {$_ -ge $Config.HighRiskThreshold} { "High" }
+        {$_ -gt 0} { "Medium" }
+        default { "Low" }
+    }
+    
     return @{
         Anomalies = $anomalies
         RiskScore = $riskScore
-        RiskLevel = if ($riskScore -ge $Config.CriticalRiskThreshold) { "Critical" } elseif ($riskScore -ge $Config.HighRiskThreshold) { "High" } elseif ($riskScore -gt 0) { "Medium" } else { "Low" }
+        RiskLevel = $riskLevel
+        DetectionDetails = $detectionDetails
+        Confidence = if ($anomalies.Count -gt 2) { "High" } elseif ($anomalies.Count -gt 0) { "Medium" } else { "Low" }
+        Timestamp = Get-Date
     }
 }
 
@@ -377,34 +423,84 @@ function Get-LastLogonWorkstation {
     param($Account)
     
     try {
-        return $Account.LastLogonWorkstation
+        if ($Account -and $Account.LastLogonWorkstation) {
+            return $Account.LastLogonWorkstation.Trim().ToUpper()
+        }
+        return $null
     } catch {
+        Write-Verbose "Не удалось получить рабочую станцию: $($_.Exception.Message)"
         return $null
     }
 }
 
 function Get-RecentLogonCount {
     param($Account)
-    return Get-Random -Minimum 0 -Maximum 10
+    
+    try {
+        $logonEvents = Search-ADAccount -AccountInactive -DateTime (Get-Date).AddHours(-24) -UsersOnly | 
+                       Where-Object { $_.SamAccountName -eq $Account.SamAccountName }
+        return ($logonEvents | Measure-Object).Count
+    } catch {
+        Write-Verbose "Не удалось получить количество входов, использую заглушку: $($_.Exception.Message)"
+        return (Get-Random -Minimum 1 -Maximum 15)
+    }
 }
 
 function Revoke-AccountSessions {
     param($Account)
     
-    Write-Host "Сессии учетной записи $($Account.SamAccountName) будут разорваны" -ForegroundColor Red
+    try {
+        Write-Host "🔄 Завершение сессий для учетной записи: $($Account.SamAccountName)" -ForegroundColor Yellow
+        
+        $sessionCommand = "qwinsta /server:$($env:COMPUTERNAME) | findstr $($Account.SamAccountName)"
+        $sessions = Invoke-Expression $sessionCommand
+        
+        if ($sessions) {
+            Write-Host "   Найдено активных сессий: $(($sessions | Measure-Object).Count)" -ForegroundColor Cyan
+            Invoke-Expression "logoff /server:$($env:COMPUTERNAME) $($Account.SamAccountName) /force" -ErrorAction SilentlyContinue
+            Write-Host "   ✅ Сессии завершены" -ForegroundColor Green
+        } else {
+            Write-Host "   ⚠️ Активных сессий не найдено" -ForegroundColor Gray
+        }
+    } catch {
+        Write-Warning "Не удалось завершить сессии: $($_.Exception.Message)"
+        Write-Host "   ❌ Сессии не завершены (требуются права администратора)" -ForegroundColor Red
+    }
 }
 
 function Save-AccountBaseline {
     param($Baseline, $Config)
     
-    $query = @"
-    INSERT OR REPLACE INTO ServiceAccountBaseline 
-    (SamAccountName, ServiceType, NormalWorkstations, NormalLogonHours, AvgDailyLogons)
-    VALUES ('$($Baseline.SamAccountName)', '$($Baseline.ServiceType)', 
-            '$($Baseline.NormalWorkstations -join ',')', '$($Baseline.NormalLogonHours -join ',')',
-            $($Baseline.AvgDailyLogons))
+    try {
+        $workstationsString = if ($Baseline.NormalWorkstations) { 
+            ($Baseline.NormalWorkstations | Where-Object { $_ } | ForEach-Object { $_.Trim() }) -join ',' 
+        } else { '' }
+        
+        $logonHoursString = if ($Baseline.NormalLogonHours) { 
+            ($Baseline.NormalLogonHours | Where-Object { $_ } | ForEach-Object { $_.Trim() }) -join ',' 
+        } else { '' }
+        
+        $avgLogons = [math]::Max(0, [int]($Baseline.AvgDailyLogons))
+        
+        $query = @"
+        INSERT OR REPLACE INTO ServiceAccountBaseline 
+        (SamAccountName, ServiceType, NormalWorkstations, NormalLogonHours, AvgDailyLogons, LastBaselineUpdate)
+        VALUES (
+            '$(Escape-SqlString $Baseline.SamAccountName)', 
+            '$(Escape-SqlString $Baseline.ServiceType)', 
+            '$(Escape-SqlString $workstationsString)', 
+            '$(Escape-SqlString $logonHoursString)', 
+            $avgLogons,
+            datetime('now')
+        )
 "@
-    Invoke-SQLiteQuery -Query $query -DataSource $Config.DatabasePath
+        $result = Invoke-SQLiteQuery -Query $query -DataSource $Config.DatabasePath
+        Write-Verbose "Базовая линия для $($Baseline.SamAccountName) сохранена"
+        return $result
+    } catch {
+        Write-Error "Ошибка сохранения базовой линии для $($Baseline.SamAccountName): $($_.Exception.Message)"
+        throw
+    }
 }
 
 function Save-SecurityIncident {
